@@ -8,7 +8,7 @@ import httpx
 from apscheduler.jobstores.mongodb import MongoDBJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from loguru import logger
 from pydantic import AnyHttpUrl, BaseModel, Field
 from pymongo import MongoClient
@@ -297,6 +297,49 @@ async def list_jobs() -> JobList:
     jobs = scheduler.get_jobs()
     items = [_job_to_info(job) for job in jobs]
     return JobList(total=len(items), items=items)
+
+
+class RunSummary(BaseModel):
+    status: str
+
+
+class JobSummary(JobInfo):
+    latest_run: RunSummary | None
+
+
+class JobPage(BaseModel):
+    total: int
+    items: list[JobSummary]
+
+
+def _job_page(page: int, size: int) -> JobPage:
+    # next_run_time changes after execution, so paginate by stable ID.
+    jobs = sorted(scheduler.get_jobs(), key=lambda job: job.id)
+    start = (page - 1) * size
+    selected = jobs[start:start + size]
+    if not selected:
+        return JobPage(total=len(jobs), items=[])
+
+    pipeline = [
+        {"$match": {"job_id": {"$in": [job.id for job in selected]}}},
+        {"$sort": {"job_id": 1, "run_at": -1}},
+        {"$group": {"_id": "$job_id", "status": {"$first": "$status"}}},
+    ]
+    latest = {
+        row["_id"]: RunSummary(status=row.get("status") or "success")
+        for row in runs_collection.aggregate(pipeline, maxTimeMS=5000)
+    }
+    return JobPage(total=len(jobs), items=[
+        JobSummary(**_job_to_info(job).model_dump(), latest_run=latest.get(job.id))
+        for job in selected
+    ])
+
+
+@app.get("/job-summaries", response_model=JobPage)
+async def job_summaries(
+    page: int = Query(1, ge=1), size: int = Query(10, ge=1, le=200)
+) -> JobPage:
+    return await asyncio.to_thread(_job_page, page, size)
 
 
 @app.delete("/jobs/{job_id}", response_model=JobResult)
